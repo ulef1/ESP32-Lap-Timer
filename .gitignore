@@ -1,0 +1,7 @@
+# ESPHome secrets — never commit real WiFi credentials
+firmware/secrets.yaml
+secrets.yaml
+
+# ESPHome build artifacts
+.esphome/
+*.bin

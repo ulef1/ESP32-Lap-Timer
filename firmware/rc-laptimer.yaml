@@ -1,0 +1,222 @@
+# ESP32 Lap Timer — complete ESPHome firmware.
+# Flash with:  esphome run rc-laptimer.yaml
+# WiFi creds live in secrets.yaml (copy from secrets.yaml.example).
+# Pinout: see ../docs/PINOUT.md
+
+esphome:
+  name: rc-laptimer
+
+esp32:
+  board: esp32dev          # classic ESP32-WROOM DevKit V1 (NOT an ESP32-S3)
+  framework:
+    type: arduino
+
+logger:
+api:
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap: {}                   # fallback hotspot for headless config
+
+captive_portal:            # serves a config page on the fallback AP
+
+# ---- state ----
+globals:
+  - id: armed
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  - id: lap_start_ms
+    type: unsigned long
+    restore_value: false
+    initial_value: '0'
+  - id: lap_count
+    type: int
+    restore_value: false
+    initial_value: '0'
+  - id: last_lap_s
+    type: float
+    restore_value: false
+    initial_value: '0'
+  - id: best_lap_s
+    type: float
+    restore_value: false
+    initial_value: '0'
+  - id: session_total_s
+    type: float
+    restore_value: false
+    initial_value: '0'
+  - id: led_blink
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+
+# ---- outputs: passive buzzer + status LED ----
+output:
+  - platform: ledc
+    pin: GPIO25
+    id: buzzer_out
+  - platform: gpio          # status LED
+    pin: GPIO26
+    id: led_out
+rtttl:
+  id: buzzer
+  output: buzzer_out
+# If your buzzer is ACTIVE (fixed tone on DC) instead of passive:
+#   delete the ledc + rtttl blocks, make buzzer_out a `platform: gpio` output,
+#   and replace each rtttl.play below with turn_on / delay / turn_off beep patterns.
+
+# ---- inputs ----
+binary_sensor:
+  # IR gate — E18-D80NK, open-collector NPN, external 10k pull-up to 3V3
+  - platform: gpio
+    id: gate
+    pin:
+      number: GPIO27
+      mode:
+        input: true
+      inverted: true        # object detected = "press"
+    filters:
+      - delayed_on: 10ms     # debounce
+    on_press:
+      then:
+        - lambda: |-
+            if (!id(armed)) return;                       // ignore unless armed
+            unsigned long now = millis();
+            if (id(lap_start_ms) == 0) {                  // first crossing = start line
+              id(lap_start_ms) = now;
+              id(buzzer).play("start:d=4,o=5,b=120:c6");
+              return;
+            }
+            float lap = (now - id(lap_start_ms)) / 1000.0;
+            if (lap < 0.4) return;                         // min-lap lockout (anti double-count)
+            id(lap_start_ms) = now;
+            id(last_lap_s) = lap;
+            id(lap_count) += 1;
+            id(session_total_s) += lap;
+            if (id(best_lap_s) == 0 || lap < id(best_lap_s)) {
+              id(best_lap_s) = lap;
+              id(buzzer).play("best:d=16,o=6,b=160:c,e,g");  // distinct best-lap tone
+            } else {
+              id(buzzer).play("lap:d=16,o=5,b=220:c");       // normal lap beep
+            }
+
+  # Arm/start switch — LATCHING (maintained): engaged = arm + zero, released = stop + freeze.
+  # For a MOMENTARY button: use a single on_press that toggles id(armed) and zeroes on arm.
+  - platform: gpio
+    id: btn_arm
+    pin:
+      number: GPIO33
+      mode: {input: true, pullup: true}
+      inverted: true
+    on_press:                            # switch ENGAGED = arm + zero counters
+      then:
+        - lambda: |-
+            id(armed) = true;
+            id(lap_start_ms) = 0;
+            id(lap_count) = 0;
+            id(last_lap_s) = 0;
+            id(best_lap_s) = 0;
+            id(session_total_s) = 0;
+        - rtttl.play: "arm:d=8,o=5,b=180:c,e"
+    on_release:                          # switch RELEASED = stop, freeze result
+      then:
+        - lambda: 'id(armed) = false;'
+        - rtttl.play: "stop:d=8,o=5,b=180:e,c"
+
+  # Reset switch — LATCHING: clears counters on either flip (both edges); leaves 'armed' alone.
+  # For a MOMENTARY button: keep only the on_press block.
+  - platform: gpio
+    id: btn_reset
+    pin:
+      number: GPIO32
+      mode: {input: true, pullup: true}
+      inverted: true
+    on_press:
+      then:
+        - script.execute: do_reset
+    on_release:
+      then:
+        - script.execute: do_reset
+
+# Reset routine (used by both edges of the reset switch)
+script:
+  - id: do_reset
+    then:
+      - lambda: |-
+          id(lap_start_ms) = 0;
+          id(lap_count) = 0;
+          id(last_lap_s) = 0;
+          id(best_lap_s) = 0;
+          id(session_total_s) = 0;
+      - rtttl.play: "rst:d=8,o=5,b=180:g"
+
+# ---- 4x TM1637 dashboard ----
+# These 14 mm modules have per-digit DECIMAL POINTS, no central colon — so time uses
+# a dot separator (MM.SS), not a colon. Under 60 s shows hundredths (SS.tt); the dot
+# is not its own cell, so 59.99 fits in 4 digits.
+display:
+  - platform: tm1637          # #1 current lap — LIVE ticking stopwatch
+    id: disp_lap
+    clk_pin: GPIO22
+    dio_pin: GPIO21
+    intensity: 5
+    update_interval: 100ms    # 10x/s = smooth tick
+    lambda: |-
+      // <60s -> hundredths (5.43 / 59.99); >=60s -> MM.SS (01.00)
+      auto show = [&](float v) {
+        if (v < 60) it.printf("%5.2f", v);
+        else { int t = (int) v; it.printf("%02d.%02d", t / 60, t % 60); }
+      };
+      if (id(armed) && id(lap_start_ms) > 0) {
+        show((millis() - id(lap_start_ms)) / 1000.0);   // running lap counts up
+      } else if (id(last_lap_s) > 0) {
+        show(id(last_lap_s));                            // stopped: freeze last lap
+      } else {
+        it.print("----");                               // idle / waiting for start
+      }
+  - platform: tm1637          # #2 fastest lap
+    id: disp_best
+    clk_pin: GPIO19
+    dio_pin: GPIO18
+    intensity: 5
+    lambda: |-
+      if (id(best_lap_s) > 0) {
+        float v = id(best_lap_s);
+        if (v < 60) it.printf("%5.2f", v);
+        else { int t = (int) v; it.printf("%02d.%02d", t / 60, t % 60); }
+      } else it.print("----");
+  - platform: tm1637          # #3 lap count
+    id: disp_count
+    clk_pin: GPIO17
+    dio_pin: GPIO16
+    intensity: 5
+    lambda: 'it.printf("%4d", id(lap_count));'
+  - platform: tm1637          # #4 session total — LIVE running clock, MM.SS
+    id: disp_total
+    clk_pin: GPIO4
+    dio_pin: GPIO23
+    intensity: 5
+    update_interval: 100ms    # ticks with the running lap
+    lambda: |-
+      float total = id(session_total_s);
+      if (id(armed) && id(lap_start_ms) > 0) {
+        total += (millis() - id(lap_start_ms)) / 1000.0;   // add running lap
+      }
+      int t = (int) total;
+      it.printf("%02d.%02d", t / 60, t % 60);              // MM.SS, rolls at 60s -> 01.00
+
+# ---- status LED: solid = idle, slow blink = armed ----
+interval:
+  - interval: 500ms
+    then:
+      - lambda: |-
+          if (id(armed)) {
+            id(led_blink) = !id(led_blink);
+            if (id(led_blink)) id(led_out).turn_on(); else id(led_out).turn_off();
+          } else {
+            id(led_out).turn_on();
+          }
